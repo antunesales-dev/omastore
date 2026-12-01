@@ -20,7 +20,7 @@ Ready for Omarchy 4.6, a stricter scan, and a faster start. Still works on 4.5.
 
 **Downloads.** Catalogs, READMEs, previews and archives are https only. A redirect to plain http is refused.
 
-**Sandbox.** The audit also runs in its own user namespace and session, with no terminal to write to.
+**Sandbox.** The audit also runs in its own user namespace and session, with no terminal to write to. It now starts when Python lives outside `/usr` (mise, pyenv, uv) or `/lib64` is laid out the Debian way; there, every scan used to fail and every install was refused.
 
 **MCP.** `omastore mcp` now speaks one JSON message per line, as MCP clients do. It used to wait for `Content-Length` headers that no MCP client sends, so it never answered. The old framing still works. README text is marked as untrusted.
 

@@ -800,3 +800,24 @@ def test_every_pattern_still_fires_through_the_prefilter(tmp_path: Path) -> None
         root = _write_tree(tmp_path / str(abs(hash(label))), {"x.sh": line + "\n"})
         whys = {finding.why for finding in scan_tree(_plugin(), root).findings}
         assert label in whys, f"{label!r} did not fire on {line!r}: {sorted(whys)}"
+
+
+def test_sandbox_shows_a_python_outside_usr_but_never_home(tmp_path: Path, monkeypatch) -> None:
+    from omastore.scan import _host_root_links, _interpreter_args
+
+    assert _interpreter_args("/usr/bin/python3.12") == []
+    install = tmp_path / "home" / ".local" / "share" / "mise" / "installs" / "python" / "3.12"
+    (install / "bin").mkdir(parents=True)
+    (install / "lib").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    args = _interpreter_args(str(install / "bin" / "python3"))
+    assert args[:3] == ["--ro-bind", str(install), str(install)]
+    assert args[3:] == ["--setenv", "LD_LIBRARY_PATH", str(install / "lib")]
+    # ~/bin/python3 would mean binding HOME itself: refused, and the scan fails closed.
+    (tmp_path / "home" / "bin").mkdir()
+    (tmp_path / "home" / "lib").mkdir()
+    assert _interpreter_args(str(tmp_path / "home" / "bin" / "python3")) == []
+    assert _interpreter_args("/bin/python3") == []
+    links = _host_root_links()
+    assert "/usr" not in links[2::3], "only /bin, /lib and friends, laid out as the host has them"
+    assert len(links) % 3 == 0 and set(links[0::3]) <= {"--symlink", "--ro-bind"}

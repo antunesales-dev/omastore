@@ -1278,26 +1278,62 @@ def sandboxed_audit_tree(root: Path) -> tuple[list[Finding], int]:
     return findings, scanned
 
 
+def _host_root_links() -> list[str]:
+    """bwrap arguments that lay out /bin, /lib and /lib64 the way this system has them.
+
+    Arch points /lib64 at usr/lib and Debian at usr/lib64, and the program
+    loader is looked up through that link, so a fixed layout only starts
+    Python on one of them.
+    """
+    args: list[str] = []
+    for name in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
+        path = Path("/") / name
+        try:
+            if path.is_symlink():
+                args += ["--symlink", os.readlink(path), str(path)]
+            elif path.is_dir():
+                args += ["--ro-bind", str(path), str(path)]
+        except OSError:
+            continue
+    return args
+
+
+def _interpreter_args(python: str) -> list[str]:
+    """bwrap arguments for a Python that does not live under /usr (mise, pyenv, uv).
+
+    Only the interpreter's own install directory is shown, read-only. One that
+    would take HOME with it is left out, and the scan then fails closed.
+    """
+    prefix = Path(python).parent.parent
+    try:
+        prefix.relative_to("/usr")
+        return []
+    except ValueError:
+        pass
+    home = Path.home().resolve()
+    if prefix == Path("/") or prefix == home or prefix in home.parents:
+        return []
+    if not (prefix / "lib").is_dir():
+        return []
+    return ["--ro-bind", str(prefix), str(prefix), "--setenv", "LD_LIBRARY_PATH", str(prefix / "lib")]
+
+
 def _bwrap_audit(root: Path) -> tuple[list[Finding], int]:
     root = root.resolve()
     pkg_parent = Path(__file__).resolve().parent.parent
     python = str(Path(sys.base_prefix) / "bin" / "python3")
     if not Path(python).is_file():
         python = sys.executable
+    python = str(Path(python).resolve())
     cmd = [
         "bwrap",
         "--ro-bind",
         "/usr",
         "/usr",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
+        *_host_root_links(),
+        "--ro-bind-try",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
         "--proc",
         "/proc",
         "--dev",
@@ -1332,6 +1368,7 @@ def _bwrap_audit(root: Path) -> tuple[list[Finding], int]:
         "--setenv",
         "PYTHONDONTWRITEBYTECODE",
         "1",
+        *_interpreter_args(python),
         "--ro-bind",
         str(pkg_parent),
         str(pkg_parent),
