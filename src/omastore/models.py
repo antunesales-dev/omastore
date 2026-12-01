@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-Kind = Literal["theme", "plugin"]
+Kind = Literal["theme", "plugin", "icons"]  # icons: Omarchy 4.6 icon sets, local only
 Tab = Literal["themes", "plugins", "installed", "packs"]
 
 
@@ -84,6 +84,7 @@ class Item:
     kinds: list[str] = field(default_factory=list)
     extra_details: bool = False
     local_name: str = ""  # `omarchy theme set` / list name when it differs from catalog title
+    unshipped: bool = False  # catalog says built-in, this Omarchy does not ship it
 
     @property
     def key(self) -> str:
@@ -105,6 +106,8 @@ class Item:
                 parts.append("built-in")
             if self.installed:
                 parts.append("on" if self.enabled else "off")
+        elif self.unshipped:
+            parts.append("not in this Omarchy")
         elif self.builtin and not self.extra:
             parts.append("stock")
         elif self.extra:
@@ -132,7 +135,7 @@ class Item:
 
     @property
     def can_apply(self) -> bool:
-        return self.kind == "theme" and self.installed and not self.current
+        return self.kind in {"theme", "icons"} and self.installed and not self.current
 
     @property
     def can_enable(self) -> bool:
@@ -154,7 +157,7 @@ class Item:
     def can_remove(self) -> bool:
         if self.first_party or self.builtin or self.current:
             return False
-        if self.kind == "theme":
+        if self.kind in {"theme", "icons"}:
             return self.extra
         return self.installed and not self.first_party
 

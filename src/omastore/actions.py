@@ -14,13 +14,66 @@ class ActionResult:
     command: list[str]
     stdout: str
     stderr: str
+    note: str = ""  # something the user should read even though the command worked
 
     @property
     def message(self) -> str:
         text = (self.stdout or self.stderr).strip()
-        if text:
-            return text
-        return "ok" if self.ok else "command failed"
+        if not text:
+            text = "ok" if self.ok else "command failed"
+        if self.note:
+            return f"{text}\n{self.note}"
+        return text
+
+
+def _installed_path(item: Item):
+    """Where omarchy put this item, or None when it cannot be found."""
+    from omastore.local import installed_plugin_path, installed_theme_path
+    from omastore.safety import theme_aliases
+
+    if item.kind != "theme":
+        return installed_plugin_path(item.id)
+    for alias in sorted(theme_aliases(item)):
+        # `omarchy theme install` names the folder after the repo, without a
+        # leading omarchy- or a trailing -theme.
+        for name in (alias, alias.removeprefix("omarchy-").removesuffix("-theme")):
+            path = installed_theme_path(name)
+            if path is not None:
+                return path
+    return None
+
+
+def scan_pin_note(item: Item, scan_result: object | None) -> str:
+    """Say so when what omarchy installed is not the commit the scan read.
+
+    The scan reads one copy and `omarchy` clones another a moment later. A repo
+    that changed in between was installed unscanned, and omarchy takes no commit
+    to pin, so this can only be told after the fact.
+    """
+    scanned = str(getattr(scan_result, "commit", "") or "").strip().lower()
+    if not scanned:
+        return ""
+    path = _installed_path(item)
+    if path is None:
+        return ""
+    from omastore.local import git_head
+
+    installed = git_head(path).strip().lower()
+    if not installed or installed == scanned:
+        return ""
+    return (
+        f"warning: installed commit {installed[:8]} is not the one that was scanned ({scanned[:8]}). "
+        f"The repo changed between the scan and the install. Run: omastore scan {item.key}"
+    )
+
+
+def _with_pin_note(result: ActionResult, item: Item, scan_result: object | None, *, dry_run: bool) -> ActionResult:
+    if result.ok and not dry_run:
+        try:
+            result.note = scan_pin_note(item, scan_result)
+        except Exception:
+            result.note = ""
+    return result
 
 
 def _run(args: list[str], *, dry_run: bool = False, timeout: int = 30) -> ActionResult:
@@ -106,8 +159,10 @@ def install(
         message = getattr(scan_result, "cli_block_message", lambda: "scan found issues")()
         return ActionResult(False, [], "", message)
     if item.kind == "theme":
-        return _run(["theme", "install", url], dry_run=dry_run, timeout=180)
-    return _run(["plugin", "add", url, "--enable", "--yes"], dry_run=dry_run, timeout=180)
+        result = _run(["theme", "install", url], dry_run=dry_run, timeout=180)
+    else:
+        result = _run(["plugin", "add", url, "--enable", "--yes"], dry_run=dry_run, timeout=180)
+    return _with_pin_note(result, item, scan_result, dry_run=dry_run)
 
 
 def apply_theme(item: Item, *, dry_run: bool = False) -> ActionResult:
@@ -119,6 +174,22 @@ def apply_theme(item: Item, *, dry_run: bool = False) -> ActionResult:
     if not operand:
         return ActionResult(False, [], "", "refused theme name")
     return _run(["theme", "set", operand], dry_run=dry_run, timeout=120)
+
+
+def apply_icons(item: Item, *, dry_run: bool = False) -> ActionResult:
+    """Pick an icon set (Omarchy 4.6+). The folder name is the operand."""
+    if item.kind != "icons":
+        return ActionResult(False, [], "", "apply is for icon sets")
+    operand = _operand(item.id, error="refused icon set name")
+    if isinstance(operand, ActionResult):
+        return operand
+    return _run(["icons", "set", operand], dry_run=dry_run, timeout=120)
+
+
+def apply_item(item: Item, *, dry_run: bool = False) -> ActionResult:
+    if item.kind == "icons":
+        return apply_icons(item, dry_run=dry_run)
+    return apply_theme(item, dry_run=dry_run)
 
 
 def enable_plugin(item: Item, *, dry_run: bool = False) -> ActionResult:
@@ -182,15 +253,17 @@ def update(
     scan_result: object | None = None,
     accept_scan_risks: bool = False,
 ) -> ActionResult:
-    _, blocked = _scan_allows(scan_result, item, accept_scan_risks=accept_scan_risks)
+    scan_result, blocked = _scan_allows(scan_result, item, accept_scan_risks=accept_scan_risks)
     if blocked is not None:
         return blocked
     if item.kind == "theme":
-        return _run(["theme", "update"], dry_run=dry_run, timeout=180)
+        result = _run(["theme", "update"], dry_run=dry_run, timeout=180)
+        return _with_pin_note(result, item, scan_result, dry_run=dry_run)
     operand = _operand(item.id, error="refused plugin id")
     if isinstance(operand, ActionResult):
         return operand
-    return _run(["plugin", "update", operand, "--yes"], dry_run=dry_run, timeout=180)
+    result = _run(["plugin", "update", operand, "--yes"], dry_run=dry_run, timeout=180)
+    return _with_pin_note(result, item, scan_result, dry_run=dry_run)
 
 
 def update_outdated(
@@ -247,6 +320,8 @@ def remove(item: Item, *, dry_run: bool = False) -> ActionResult:
         return operand
     if item.kind == "theme":
         return _run(["theme", "remove", operand], dry_run=dry_run, timeout=180)
+    if item.kind == "icons":
+        return _run(["icons", "remove", operand], dry_run=dry_run, timeout=180)
     if not dry_run:
         from omastore.local import restore_hidden_bar_widgets
 

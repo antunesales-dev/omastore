@@ -6,6 +6,7 @@ from typing import Sequence
 
 from omastore import __version__
 from omastore.actions import (
+    apply_item,
     apply_theme,
     describe_outdated_update,
     disable_plugin,
@@ -34,6 +35,7 @@ def _find(items: list[Item], token: str) -> Item:
     catalogs = Catalogs(
         themes=[item for item in items if item.kind == "theme"],
         plugins=[item for item in items if item.kind == "plugin"],
+        others=[item for item in items if item.kind not in {"theme", "plugin"}],
     )
     item = catalogs.find(token)
     if item is None:
@@ -293,7 +295,7 @@ def _act(args: argparse.Namespace, name: str) -> int:
         print(result.message)
         return 0 if result.ok else 1
     runners = {
-        "apply": apply_theme,
+        "apply": apply_item if item.kind == "icons" else apply_theme,
         "enable": enable_plugin,
         "disable": disable_plugin,
         "remove": remove,
@@ -543,6 +545,52 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0 if result.verdict == "clean" else 2
 
 
+def cmd_icons(args: argparse.Namespace) -> int:
+    """Icon sets (Omarchy 4.6+): list them, or pick one with `omarchy icons set`."""
+    from omastore.local import icon_set_id, icon_sets_supported
+
+    if not icon_sets_supported():
+        print("this Omarchy has no icon sets (they arrive with Omarchy 4.6)")
+        return 1
+    items, _ = _load(force=args.refresh)
+    sets = [item for item in items if item.kind == "icons"]
+    if args.action in {None, "list"}:
+        if not sets:
+            print("no icon sets found")
+            return 1
+        for item in sets:
+            mark = "●" if item.current else "○"
+            where = "yours" if item.extra else "built-in"
+            print(f"{mark} {item.name:20} {item.key:24} {where}")
+        return 0
+    if not args.name:
+        print("usage: omastore icons set <name>")
+        return 2
+    wanted = icon_set_id(" ".join(args.name))
+    item = next((row for row in sets if row.id == wanted), None)
+    if item is None:
+        print(f"no icon set named {' '.join(args.name)!r}. Try: omastore icons")
+        return 1
+    if item.current:
+        print(f"{item.name} is already the icon set in use")
+        return 0
+    result = apply_item(item, dry_run=args.dry_run)
+    print(result.message)
+    return 0 if result.ok else 1
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from omastore.doctor import run_checks
+
+    failed = False
+    for check in run_checks():
+        print(f"{check.mark} {check.name:18} {check.detail}")
+        if check.hint:
+            print(f"  {'':18} {check.hint}")
+        failed = failed or check.status == "fail"
+    return 1 if failed else 0
+
+
 def cmd_tui(args: argparse.Namespace) -> int:
     from omastore.app import run_tui
 
@@ -658,6 +706,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan = sub.add_parser("scan", help="static pre-install scan of a theme or plugin (never executes it)")
     scan.add_argument("id")
     scan.set_defaults(func=cmd_scan)
+
+    icons = sub.add_parser("icons", help="list icon sets, or pick one (Omarchy 4.6+)")
+    icons.add_argument("action", nargs="?", choices=("list", "set"))
+    icons.add_argument("name", nargs="*", help="icon set name, with: omastore icons set <name>")
+    icons.set_defaults(func=cmd_icons)
+
+    doctor = sub.add_parser("doctor", help="check omastore's setup: omarchy version, sandbox, git, catalogs")
+    doctor.set_defaults(func=cmd_doctor)
     return parser
 
 

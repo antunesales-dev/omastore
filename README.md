@@ -27,8 +27,8 @@ It is meant to stay simple.
 1. Open `omastore`.
 2. Type `/` and search, or press `1` / `2` / `3` / `4` for themes, plugins, installed, or suggested packs.
 3. Filter with `f` (installed / available / extra / stock / **outdated**), `v` (community / built-in), `y` (verified), `m` (active / inactive / all), and `s` (stars / name / recent). You can also type prefixes in the search box: `hue:blue`, `tag:bar`, `by:oldjobobo`, `is:available`, `is:outdated`, `is:updatable`, `is:inactive`, `src:community`. On plugins, **active** (default) hides community listings whose GitHub repo has not been updated in 90 days — not a delist; `m all` or omarchyplugins.com still has the full gallery. Installed extras stay visible. On a listing, `g` shows more from the same author on the **current** tab (`1` / `2` for the other kind). On a pack, `g` (or clicking a member name) opens those plugins.
-4. The **installed** tab groups current theme, extra themes, community plugins, then built-in plugins. Stock themes are not dumped into that list (use `v` built-in if you want them). Installed themes on other tabs show a filled **●** (green if it is the current theme, cyan otherwise) and sort above catalog-only rows. Plugin rows show a green **✓** when the HANCORE catalog verified them, or a yellow **−** when they are unverified. A yellow **↑** means git HEAD is behind and `[u]` updates it. On Installed or Plugins with `f` outdated, `u` scans every listed extra, then updates (one `omarchy theme update` for extra git themes). On the plugins tab, `f` is installed / not-installed / outdated, `v` is community / built-in, `y` is verified / unverified, and `s` sorts by rating (outdated rows stay at the top). You can also type `is:installed`, `is:not-installed`, `is:outdated`, `src:builtin`, `verified:yes`, `stars:10`. On the installed tab, `f` is all / extra / outdated.
-5. Press `enter` (or `i`) to install. omastore first scans a copy of the repo without running it (`checking repo in a sandbox…`). Clean and **warn** listings (network `fetch`, QML `Process`, `hyprctl`, unknown https hosts) get the usual confirm, then the official `omarchy` command. **Block** hits (`curl | bash`, secrets, obfuscation, crashed fetch) stop the install: abort, open a prefilled report draft, or install anyway after a second confirm. `--yes` is enough for warn; it cannot skip a failed scan. Packs are hand-picked verified plugins from the HANCORE catalog (Everyday, Developer, Finance, Designer, Music, Artist, Gamer), not a keyword dump and not a new store. In a pack, **●** is already installed and **○** is still to install. `i` scans every remaining plugin, confirms if they are all clean, then installs them one by one. A blocked member fails the whole pack. `x` confirms every installed member, then removes them one by one. A plugin that also sits in another pack is still removed.
+4. The **installed** tab groups current theme, extra themes, community plugins, then built-in plugins. On Omarchy 4.6 it ends with **icon sets**: `a` or `enter` switches the set, `x` removes one of yours. Stock themes are not dumped into that list (use `v` built-in if you want them). Installed themes on other tabs show a filled **●** (green if it is the current theme, cyan otherwise) and sort above catalog-only rows. Plugin rows show a green **✓** when the HANCORE catalog verified them, or a yellow **−** when they are unverified. A yellow **↑** means git HEAD is behind and `[u]` updates it. On Installed or Plugins with `f` outdated, `u` scans every listed extra, then updates (one `omarchy theme update` for extra git themes). On the plugins tab, `f` is installed / not-installed / outdated, `v` is community / built-in, `y` is verified / unverified, and `s` sorts by rating (outdated rows stay at the top). You can also type `is:installed`, `is:not-installed`, `is:outdated`, `src:builtin`, `verified:yes`, `stars:10`. On the installed tab, `f` is all / extra / outdated.
+5. Press `enter` (or `i`) to install. omastore first scans a copy of the repo without running it (`checking repo in a sandbox…`). Clean and **warn** listings (network `fetch`, QML `Process`, `subprocess`, `hyprctl`, `sudo`, autostart, unknown https hosts) get the usual confirm, then the official `omarchy` command. **Block** hits (`curl | bash`, secrets and credential stores, `eval`-style obfuscation, a native binary, crashed fetch) stop the install: abort, open a prefilled report draft, or install anyway after a second confirm. `--yes` is enough for warn; it cannot skip a failed scan. Packs are hand-picked verified plugins from the HANCORE catalog (Everyday, Developer, Finance, Designer, Music, Artist, Gamer), not a keyword dump and not a new store. In a pack, **●** is already installed and **○** is still to install. `i` scans every remaining plugin, confirms if they are all clean, then installs them one by one. A blocked member fails the whole pack. `x` confirms every installed member, then removes them one by one. A plugin that also sits in another pack is still removed.
 
 While the TUI is open it follows the current Omarchy theme (including colors) and installed plugins. Catalog JSON still caches for six hours; `r` refreshes it.
 
@@ -51,7 +51,7 @@ Press `?` in the TUI for credits, version, and a changelog tab (`l`). Or run `om
 
 ## Install
 
-Needs Python 3.12+ and the `omarchy` CLI.
+Needs Python 3.12+ and the `omarchy` CLI. Tested on Omarchy 4.5 and the 4.6 release candidates. `omastore doctor` says what it found on your machine.
 
 ```bash
 git clone https://github.com/antunesales-dev/omastore.git
@@ -113,6 +113,9 @@ omastore install plugin:omarchy-overview --yes --i-accept-scan-risks
 omastore remove plugin:omarchy-overview
 omastore list --installed
 omastore refresh
+omastore icons                    # icon sets (Omarchy 4.6+)
+omastore icons set arcade
+omastore doctor                   # omarchy version, scan sandbox, git, catalogs
 omastore about
 omastore changelog
 omastore mcp                      # stdio MCP (browse/audit; mutate off unless OMASTORE_MCP_ALLOW_MUTATE=1)
@@ -120,7 +123,7 @@ omastore mcp                      # stdio MCP (browse/audit; mutate off unless O
 
 ### MCP (agents)
 
-`omastore mcp` is a stdio MCP server over the **same** limehawk and HANCORE catalogs. It is an agent client, not a new store.
+`omastore mcp` is a stdio MCP server over the **same** limehawk and HANCORE catalogs. It is an agent client, not a new store. It speaks one JSON message per line, as MCP clients do. Names, descriptions and READMEs it returns are written by each listing's author; the server tells the agent to treat them as data.
 
 Read-only tools: `search`, `info`, `installed`, `packs`, `pack`, `audit`, `hidden_widgets`, `scan`, `outdated`.
 
@@ -157,13 +160,15 @@ Example Cursor/Claude config:
 | `o` / `c` | open the author repo / catalog site |
 | `g` | more from this author (same tab); on a pack: show those plugins |
 | `p` | enlarge the screenshot (`+`/`−` zoom, arrows pan, `o` opens the file) |
-| `a` | apply theme |
+| `a` | apply theme or icon set |
 | `e` / `d` | enable / disable plugin |
 | `u` | update (on Installed/`f outdated`: every listed extra) |
 | `x` | remove (on a pack: every installed member) |
 | `r` | refresh catalogs |
 | `?` | credits (version + changelog tab) |
 | `q` | quit |
+
+Long lists draw 500 rows at a time. The last row shows how many are left; move onto it to draw more.
 
 Theme detail shows the catalog palette. After you settle on a row, omastore also shows a 16:9 screenshot: the theme's own `preview.png` if it is installed, otherwise a catalog or GitHub image, rendered with Sixel (Foot) or Kitty graphics (Ghostty) via textual-image, with half-block as fallback (`p` opens the file). Thin plugin listings fill empty fields from the author's `manifest.json` without overwriting catalog text. Plugin about is still the marketplace listing plus the upstream README.
 
@@ -178,7 +183,11 @@ Catalogs cache under `~/.cache/omastore/` for six hours. `omastore refresh` fetc
 
 Community themes and plugins are third-party code. Plugins run unsandboxed inside `omarchy-shell`. omastore is not a sandbox, and a clean scan is not proof of safety. HANCORE's verified badge is a signal; we still scan.
 
-Before `omarchy plugin add` / `omarchy theme install`, omastore fetches a GitHub archive or a hookless shallow clone to a temp dir. The static audit then runs in **bubblewrap** (no network, no HOME, no extra capabilities). It never imports QML and never runs `qmlscene`. If the fetch, sandbox, or parse fails, install is refused (fail closed). `--yes` alone does not skip a failed scan; `--i-accept-scan-risks` only covers pattern hits, not a crashed scan. After you confirm, the official `omarchy` command still installs into omarchy-shell, which is **not** a sandbox.
+Before `omarchy plugin add` / `omarchy theme install`, omastore fetches a GitHub archive or a hookless shallow clone to a temp dir, over https only. An archive that unpacks past 96 MiB, or a clone past 768 MiB, is refused before it is written. The static audit then runs in **bubblewrap** (no network, no HOME, no extra capabilities, its own user namespace and session). It never imports QML and never runs `qmlscene`. If the fetch, sandbox, or parse fails, install is refused (fail closed).
+
+Warnings and blocks are counted apart, so a file full of warnings cannot hide a block. `tests/`, `dist/` and `vendor/` are skipped as noise, except for files the manifest or the scanned code loads from them. What the scan cannot read, it says: a native binary is a block, compiled code and oversized code files are a warn.
+
+The scan records the commit it read. `omarchy` clones the repo again a moment later and takes no commit to pin, so if the repo changed in between, omastore tells you after the install that what landed is not what was scanned. `--yes` alone does not skip a failed scan; `--i-accept-scan-risks` only covers pattern hits, not a crashed scan. After you confirm, the official `omarchy` command still installs into omarchy-shell, which is **not** a sandbox.
 
 Findings can be turned into a **draft** GitHub issue (HANCORE listing repo and/or the plugin repo). omastore never POSTs that issue.
 

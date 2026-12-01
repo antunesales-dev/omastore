@@ -262,7 +262,9 @@ def matches_filters(item: Item, query: Query) -> bool:
                 return False
         elif item.first_party or item.builtin:
             return False
-    if query.status == "stock" and not ((item.builtin or item.first_party) and not item.extra):
+    if query.status == "stock" and (
+        getattr(item, "unshipped", False) or not ((item.builtin or item.first_party) and not item.extra)
+    ):
         return False
     if query.status == "current" and not item.current:
         return False
@@ -333,6 +335,8 @@ def installed_section(item: Item) -> int:
         return 2
     if item.kind == "plugin":
         return 3
+    if item.kind == "icons":
+        return 5
     return 4
 
 
@@ -342,6 +346,7 @@ INSTALLED_SECTION_LABELS = (
     "community plugins",
     "built-in plugins",
     "stock themes",
+    "icon sets",
 )
 
 

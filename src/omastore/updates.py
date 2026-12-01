@@ -67,7 +67,7 @@ def _mark_one(item: Item, local: Any | None) -> None:
 
 
 def _eligible(item: Item, local: Any | None) -> bool:
-    if item.first_party:
+    if item.first_party or item.kind not in {"theme", "plugin"}:
         return False
     if item.kind == "theme":
         extra = item.extra

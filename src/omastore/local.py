@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from omastore.models import Item, slugify
-from omastore.safety import contained_child, theme_aliases, theme_repo_aliases
+from omastore.safety import contained_child, safe_cli_arg, theme_aliases, theme_repo_aliases
 
 
 def _home() -> Path:
@@ -20,6 +20,43 @@ def user_themes_dir() -> Path:
 
 def user_plugins_dir() -> Path:
     return _home() / ".config" / "omarchy" / "plugins"
+
+
+def user_icons_dir() -> Path:
+    return _home() / ".config" / "omarchy" / "icons"
+
+
+def stock_icons_dir() -> Path:
+    return Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "icons"
+
+
+def icon_sets_supported() -> bool:
+    """Icon sets arrived with Omarchy 4.6. Older releases have no `omarchy icons`."""
+    root = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"))
+    return (root / "bin" / "omarchy-icons-list").is_file()
+
+
+ICON_SET_ABOUT = (
+    "Icon sets are new in Omarchy 4.6. A set says what each app icon looks like; "
+    "the theme says which colors it is drawn in.\n\n"
+    "Press `a` or `enter` to switch. omastore runs `omarchy icons set`.\n\n"
+    "There is no community catalog for icon sets yet. To add one from git, run "
+    "`omarchy icons install <git url>`; it then shows up here."
+)
+
+
+def icon_set_id(name: str) -> str:
+    """Folder name of a set, from the name `omarchy icons list` shows."""
+    return str(name or "").strip().lower().replace(" ", "-")
+
+
+def icon_set_preview_file(set_id: str) -> Path | None:
+    """The set's own preview image: the user's copy first, then the built-in one."""
+    for root in (user_icons_dir(), stock_icons_dir()):
+        found = _preview_in(_existing_child(root, set_id))
+        if found:
+            return found
+    return None
 
 
 def shell_json_path() -> Path:
@@ -356,6 +393,9 @@ def run_omarchy(*args: str, check: bool = False, timeout: float = 30) -> subproc
         return subprocess.CompletedProcess(["omarchy", *args], 1, "", "omarchy timed out")
 
 
+ThemeDirs = tuple[dict[str, str], dict[str, str]]  # (user, stock): lowercased name -> name on disk
+
+
 @dataclass
 class LocalState:
     current_theme: str = ""
@@ -366,9 +406,96 @@ class LocalState:
     plugins: dict[str, dict] = field(default_factory=dict)
     omarchy_ok: bool = True
     error: str = ""
+    # Stock themes made for other hardware (Omarchy 4.6 `hardware` file) that
+    # `omarchy theme list` leaves out on this machine.
+    hidden_stock_slugs: set[str] = field(default_factory=set)
+    theme_dirs: ThemeDirs | None = None
+    icon_sets: dict[str, str] = field(default_factory=dict)  # set id -> display name
+    current_icons: str = ""  # set id in use
+    extra_icon_ids: set[str] = field(default_factory=set)  # sets in ~/.config/omarchy/icons
 
     def theme_display(self, slug: str) -> str:
         return self.theme_names.get(slug, slug)
+
+
+def omarchy_version() -> str:
+    """Version of the installed Omarchy, e.g. '4.6.0'. '' when it cannot be read.
+
+    `omarchy version` is the packaged version; $OMARCHY_PATH/version can be a
+    development placeholder, so it is only the fallback.
+    """
+    try:
+        completed = run_omarchy("version", timeout=10)
+    except FileNotFoundError:
+        completed = None
+    if completed is not None and completed.returncode == 0:
+        first = (completed.stdout or "").strip().splitlines()
+        if first and first[0].strip():
+            return first[0].strip()
+    root = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"))
+    try:
+        return (root / "version").read_text(encoding="utf-8").strip().splitlines()[0].strip()
+    except (OSError, IndexError, UnicodeError):
+        return ""
+
+
+def version_tuple(text: str) -> tuple[int, ...]:
+    """Leading numeric parts of a version: '4.6.0-rc2' -> (4, 6, 0)."""
+    parts: list[int] = []
+    for piece in str(text or "").strip().split("."):
+        digits = ""
+        for ch in piece:
+            if not ch.isdigit():
+                break
+            digits += ch
+        if not digits:
+            break
+        parts.append(int(digits))
+        if digits != piece:
+            break
+    return tuple(parts)
+
+
+def _dir_names(root: Path) -> dict[str, str]:
+    """Lowercased directory name -> name on disk, read in one pass over root."""
+    names: dict[str, str] = {}
+    try:
+        entries = sorted(root.iterdir()) if root.is_dir() else []
+    except OSError:
+        return names
+    for entry in entries:
+        try:
+            if not (entry.is_dir() or entry.is_symlink()):
+                continue
+        except OSError:
+            continue
+        child = contained_child(root, entry.name)
+        if child is None:
+            continue
+        names.setdefault(entry.name.lower(), child.name)
+    return names
+
+
+def theme_dir_index() -> ThemeDirs:
+    """Installed theme directories, user first. One listing per directory."""
+    return _dir_names(user_themes_dir()), _dir_names(stock_themes_dir())
+
+
+def hardware_limited_themes(root: Path | None = None) -> set[str]:
+    """Stock theme folders that carry a `hardware` file (made for one machine)."""
+    base = stock_themes_dir() if root is None else root
+    found: set[str] = set()
+    try:
+        entries = list(base.iterdir()) if base.is_dir() else []
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            if entry.is_dir() and (entry / "hardware").is_file():
+                found.add(entry.name)
+        except OSError:
+            continue
+    return found
 
 
 def _dir_slugs(path: Path) -> set[str]:
@@ -385,15 +512,69 @@ def _dir_slugs(path: Path) -> set[str]:
     return slugs
 
 
+_LOCAL_QUERIES = (("theme", "list"), ("theme", "current"), ("plugin", "list", "--json"))
+_ICON_QUERIES = (("icons", "list"), ("icons", "current", "--id"))
+
+
+def _run_local_queries(*, icons: bool = False) -> list[subprocess.CompletedProcess[str]]:
+    """The read-only `omarchy` queries, side by side. Icon queries only on 4.6+."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls = (*_LOCAL_QUERIES, *(_ICON_QUERIES if icons else ()))
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        futures = [pool.submit(run_omarchy, *call) for call in calls]
+        return [future.result() for future in futures]
+
+
+def _load_icon_sets(
+    state: LocalState,
+    listed: subprocess.CompletedProcess[str],
+    current: subprocess.CompletedProcess[str],
+) -> None:
+    if listed.returncode != 0:
+        return
+    for line in listed.stdout.splitlines():
+        name = line.strip()
+        ident = icon_set_id(name)
+        if ident and safe_cli_arg(ident):
+            state.icon_sets[ident] = name
+    if current.returncode == 0:
+        state.current_icons = icon_set_id(current.stdout.strip().splitlines()[0] if current.stdout.strip() else "")
+    state.extra_icon_ids = {name for name in _dir_names(user_icons_dir())}
+
+
+def _hide_hardware_limited(state: LocalState, listed_ok: bool) -> None:
+    """Drop stock themes made for other hardware that `omarchy theme list` left out.
+
+    Omarchy 4.6 hides them from its own pickers; `omarchy theme set` still
+    applies one, so the theme in use stays listed.
+    """
+    if not listed_ok or not state.theme_names:
+        return
+    for name in hardware_limited_themes():
+        lowered, slug = name.lower(), slugify(name)
+        if slug in state.theme_names or lowered in state.theme_names:
+            continue
+        if slug and slug == state.current_slug:
+            continue
+        if {lowered, slug} & state.extra_slugs:
+            continue
+        state.stock_slugs.discard(lowered)
+        state.stock_slugs.discard(slug)
+        state.hidden_stock_slugs.update(x for x in (lowered, slug) if x)
+        if state.theme_dirs is not None:
+            state.theme_dirs[1].pop(lowered, None)
+
+
 def load_local() -> LocalState:
     state = LocalState()
     state.extra_slugs = _dir_slugs(user_themes_dir())
     state.stock_slugs = _dir_slugs(stock_themes_dir())
+    state.theme_dirs = theme_dir_index()
 
+    with_icons = icon_sets_supported()
     try:
-        listed = run_omarchy("theme", "list")
-        current = run_omarchy("theme", "current")
-        plugins = run_omarchy("plugin", "list", "--json")
+        listed, current, plugins, *icon_rows = _run_local_queries(icons=with_icons)
     except FileNotFoundError:
         state.omarchy_ok = False
         state.error = "omarchy CLI not found on PATH"
@@ -407,6 +588,9 @@ def load_local() -> LocalState:
     if current.returncode == 0:
         state.current_theme = current.stdout.strip()
         state.current_slug = slugify(state.current_theme)
+    _hide_hardware_limited(state, listed.returncode == 0)
+    if len(icon_rows) == 2:
+        _load_icon_sets(state, icon_rows[0], icon_rows[1])
     if plugins.returncode == 0 and plugins.stdout.strip():
         try:
             rows = json.loads(plugins.stdout)
@@ -421,18 +605,25 @@ def load_local() -> LocalState:
     return state
 
 
-def theme_list_name(aliases: set[str], local: LocalState) -> str:
-    """Display name from `omarchy theme list`, else an installed directory basename."""
+def theme_list_name(aliases: set[str], local: LocalState, dirs: ThemeDirs | None = None) -> str:
+    """Display name from `omarchy theme list`, else an installed directory basename.
+
+    `dirs` is the directory index for this pass. Probing the disk once per alias
+    cost over a second on a full catalog, so callers that loop pass one in.
+    """
     needles = {alias for alias in aliases if alias} | {slugify(alias) for alias in aliases if alias}
     needles.discard("")
     for alias in needles:
         name = local.theme_names.get(alias)
         if name:
             return name
-    for alias in needles:
-        path = installed_theme_path(alias) or _existing_child(stock_themes_dir(), alias)
-        if path is not None:
-            return path.name
+    if dirs is None:
+        dirs = local.theme_dirs if local.theme_dirs is not None else theme_dir_index()
+    user, stock = dirs
+    for alias in sorted(needles):
+        found = user.get(alias.lower()) or stock.get(alias.lower())
+        if found:
+            return found
     extra = needles & (local.extra_slugs | local.stock_slugs)
     if extra:
         return max(extra, key=len)
@@ -466,6 +657,8 @@ def local_fingerprint() -> tuple:
         user_themes_dir(),
         user_plugins_dir(),
         shell_json_path(),
+        Path.home() / ".local/state/omarchy/current/icons.name",
+        user_icons_dir(),
     )
     rows: list[tuple[str, int, str]] = []
     for path in paths:
@@ -488,6 +681,7 @@ def overlay(items: list[Item], local: LocalState) -> list[Item]:
     known_theme_slugs: set[str] = set()
     known_plugin_ids = {item.id for item in incoming if item.kind == "plugin"}
     local_slugs = set(local.theme_names) | local.extra_slugs | local.stock_slugs
+    theme_dirs = local.theme_dirs if local.theme_dirs is not None else theme_dir_index()
     result: list[Item] = []
 
     for item in incoming:
@@ -511,7 +705,15 @@ def overlay(items: list[Item], local: LocalState) -> list[Item]:
                 item.builtin = bool(item.builtin) or (
                     bool(aliases & local.stock_slugs) and not item.extra
                 )
-            item.local_name = theme_list_name(aliases, local)
+            item.local_name = theme_list_name(aliases, local, theme_dirs)
+            # The catalog can call a theme built-in that this Omarchy does not
+            # ship: one dropped by a later release, or made for other hardware.
+            item.unshipped = bool(
+                item.builtin
+                and not item.installed
+                and local.stock_slugs
+                and not (aliases & local.stock_slugs)
+            )
             known_theme_slugs.update(id_al)
             if item.installed:
                 known_theme_slugs.update(aliases & local_slugs)
@@ -564,6 +766,27 @@ def overlay(items: list[Item], local: LocalState) -> list[Item]:
                 local_only=True,
                 local_name=slug,
                 description="Installed locally. Not listed in the community catalog.",
+            )
+        )
+    for set_id, name in sorted(local.icon_sets.items()):
+        extra = set_id in local.extra_icon_ids
+        result.append(
+            Item(
+                kind="icons",
+                id=set_id,
+                name=name,
+                installed=True,
+                current=set_id == local.current_icons,
+                extra=extra,
+                builtin=not extra,
+                local_only=True,
+                local_name=name,
+                description=(
+                    "Every app shows the icon its package installed."
+                    if set_id == "original"
+                    else "Icon set for the launcher and dock, drawn in the current theme's colors."
+                ),
+                readme=ICON_SET_ABOUT,
             )
         )
     for plugin_id, row in local.plugins.items():

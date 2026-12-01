@@ -34,6 +34,14 @@ Severity = Literal["block", "warn"]
 
 MAX_ARCHIVE_BYTES = MAX_FETCH_BYTES
 MAX_EXTRACTED_FILES = 800
+# A 12 MiB gzip can unpack to gigabytes, and the scan unpacks into /tmp (RAM).
+MAX_EXTRACTED_BYTES = 96 * 1024 * 1024
+# Files pulled in by reference from a skipped directory (tests/, dist/, vendor/).
+MAX_REFERENCED_FILES = 200
+# A clone is the fallback for repos too big to fetch as an archive (themes with
+# wallpapers), so it gets more room, checked before anything is checked out.
+MAX_CLONE_BYTES = 768 * 1024 * 1024
+MAX_CLONE_FILES = 6000
 MAX_SCAN_FILE_BYTES = 256 * 1024
 MAX_FINDINGS = 40
 MAX_FINDINGS_PER_FILE = 8
@@ -131,14 +139,35 @@ CODE_SUFFIXES = {
     ".yaml",
     ".yml",
     ".qmlinc",
+    ".lua",
+    ".pl",
+    ".rb",
+    ".php",
+    ".awk",
+    ".ps1",
+    ".service",
+    ".timer",
+    ".socket",
+    ".path",
+    ".rules",
 }
 
 DOC_SUFFIXES = {".md", ".txt", ".rst"}
+
+# Compiled code the scan cannot read. Native code is a block; bytecode is a warn.
+NATIVE_SUFFIXES = {".so", ".dll", ".dylib"}
+COMPILED_SUFFIXES = {".wasm", ".qmlc", ".jsc", ".pyc", ".pyo", ".bin"}
+_ELF_MAGIC = b"\x7fELF"
+
+# Text where a bidirectional control character is expected to be data, not code.
+_BIDI_DATA_SUFFIXES = {".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".htm", ".desktop"}
 
 MANIFEST_NAMES = ("plugin.json", "manifest.json", "omarchy-plugin.json")
 
 MANIFEST_FILE_KEYS = ("main", "qml", "entry", "source", "file", "module")
 MANIFEST_FILE_LIST_KEYS = ("files", "qmlFiles", "components", "modules")
+# Omarchy's own manifest names its QML under entryPoints: {"barWidget": "Widget.qml"}.
+MANIFEST_FILE_MAP_KEYS = ("entryPoints",)
 
 # Hosts a plugin may mention without counting as a mystery endpoint.
 OK_HOSTS = {
@@ -180,10 +209,11 @@ _NETWORK_APIS = [
 _PROCESS_APIS = [
     (re.compile(r"\bProcess\s*\{"), "QML Process", "process", "warn"),
     (re.compile(r"\bQProcess\b"), "QProcess", "process", "warn"),
-    (re.compile(r"\bsubprocess\b"), "subprocess", "process"),
-    (re.compile(r"\bos\.system\s*\("), "os.system", "process"),
-    (re.compile(r"\bos\.popen\s*\("), "os.popen", "process"),
-    (re.compile(r"\bpopen\s*\("), "popen", "process"),
+    # Starting a program is a warn in every language, as QML Process is.
+    (re.compile(r"\bsubprocess\b"), "subprocess", "process", "warn"),
+    (re.compile(r"\bos\.system\s*\("), "os.system", "process", "warn"),
+    (re.compile(r"\bos\.popen\s*\("), "os.popen", "process", "warn"),
+    (re.compile(r"\bpopen\s*\("), "popen", "process", "warn"),
     (re.compile(r"\bexec\s*\("), "exec(", "process", "warn"),
     (re.compile(r"\bhyprctl\b"), "hyprctl", "process", "warn"),
     (re.compile(r"\bbash\s+-c\b"), "bash -c", "process", "warn"),
@@ -192,7 +222,28 @@ _PROCESS_APIS = [
     (re.compile(r"/bin/bash\b"), "/bin/bash", "process", "warn"),
     (re.compile(r"\bchild_process\b"), "child_process", "process", "warn"),
     (re.compile(r"\bspawnSync\s*\("), "spawnSync", "process", "warn"),
-    (re.compile(r"\bctypes\b"), "ctypes", "process"),
+    (re.compile(r"\bctypes\b"), "ctypes", "process", "warn"),
+    (re.compile(r"\bexecDetached\b"), "execDetached", "process", "warn"),
+    (re.compile(r"\bos\.execute\s*\("), "os.execute", "process", "warn"),
+    (re.compile(r"\bio\.popen\s*\("), "io.popen", "process", "warn"),
+    (re.compile(r"\b(sudo|pkexec|doas)\s+[\w./-]"), "asks for root", "process", "warn"),
+    # Piping a download or a decoded blob into a shell is a block in code too,
+    # not only in a README.
+    (re.compile(r"curl[^\n]{0,120}\|\s*(sudo\s+)?(ba|z|da)?sh\b"), "curl | bash", "process"),
+    (re.compile(r"wget[^\n]{0,120}\|\s*(sudo\s+)?(ba|z|da)?sh\b"), "wget | sh", "process"),
+    (re.compile(r"base64\s+(-d|--decode)[^\n]{0,80}\|\s*(sudo\s+)?(ba|z|da)?sh\b"), "base64 -d | sh", "obfuscation"),
+    (re.compile(r"\b(ba|z|da)?sh\s+-i\b[^\n]{0,80}/dev/tcp/"), "interactive shell over /dev/tcp", "process"),
+    (re.compile(r"/dev/tcp/"), "raw /dev/tcp socket", "network", "warn"),
+    (re.compile(r"\b(nc|ncat|netcat)\b[^\n]{0,60}\s-[A-Za-z]*e\b"), "netcat -e (reverse shell)", "process"),
+]
+
+# Starting at login without the user asking for it.
+_PERSISTENCE = [
+    (re.compile(r"\.config/autostart\b"), "autostart entry", "persistence", "warn"),
+    (re.compile(r"\.config/systemd/user\b"), "systemd user unit", "persistence", "warn"),
+    (re.compile(r"\bsystemctl\s+(--user\s+)?enable\b"), "systemctl enable", "persistence", "warn"),
+    (re.compile(r"(^|[^\w])\.(bashrc|zshrc|bash_profile|zprofile|profile)\b"), "shell startup file", "persistence", "warn"),
+    (re.compile(r"\bcrontab\b"), "crontab", "persistence", "warn"),
 ]
 
 _SECRET_APIS = [
@@ -206,7 +257,34 @@ _SECRET_APIS = [
     (re.compile(r"\b\.netrc\b"), ".netrc", "secrets"),
     (re.compile(r"\bGH_TOKEN\b"), "GH_TOKEN", "secrets"),
     (re.compile(r"\bAWS_SECRET"), "AWS_SECRET", "secrets"),
+    (re.compile(r"\.aws/credentials\b"), "~/.aws/credentials", "secrets"),
+    (re.compile(r"\.config/gh/hosts\.yml\b"), "GitHub CLI token", "secrets"),
+    (re.compile(r"\.git-credentials\b"), ".git-credentials", "secrets"),
+    (re.compile(r"\.kube/config\b"), "~/.kube/config", "secrets"),
+    (re.compile(r"\.docker/config\.json\b"), "Docker registry login", "secrets"),
+    (re.compile(r"\.local/share/keyrings\b"), "login keyring", "secrets"),
+    # Where a plugin is supposed to keep its own token, so a warn.
+    (re.compile(r"\bsecret-tool\b"), "secret-tool (keyring)", "secrets", "warn"),
+    # Browser profiles: saved logins and session cookies.
+    (re.compile(r"\.mozilla/firefox\b"), "Firefox profile", "secrets", "warn"),
+    (re.compile(r"\.config/(google-chrome|chromium|BraveSoftware|vivaldi|microsoft-edge)\b"), "browser profile", "secrets", "warn"),
+    (re.compile(r"\b(cookies\.sqlite|key4\.db|Login Data)\b"), "browser credential store", "secrets"),
+    # Coding-agent logins. Omarchy 4.6 keeps several accounts on one machine.
+    # Usage widgets read these on purpose, so it is a warn the confirm shows.
+    (re.compile(r"\.claude/\.credentials\.json\b"), "Claude login file", "secrets", "warn"),
+    (re.compile(r"\.codex/auth\.json\b"), "Codex login file", "secrets", "warn"),
+    (re.compile(r"\.config/op/"), "1Password CLI config", "secrets"),
+    (re.compile(r"\b(ANTHROPIC|OPENAI|GEMINI|XAI|OPENROUTER)_API_KEY\b"), "model API key", "secrets", "warn"),
+    (re.compile(r"\bGITHUB_TOKEN\b"), "GITHUB_TOKEN", "secrets", "warn"),
 ]
+
+# Trojan Source: characters that make code read differently from how it runs.
+_BIDI_CONTROL = re.compile("[\u202a-\u202e\u2066-\u2069]")
+
+# A quoted path to another code file, as an import or a command argument has it.
+_REF_RE = re.compile(
+    r"""["'`]((?:file://)?[^"'`\s]{1,200}\.(?:qml|js|mjs|cjs|py|sh|bash|zsh|fish|lua|pl|rb))["'`]"""
+)
 
 _SHELL_JSON_WRITE = re.compile(
     r"shell\.json.*(write|save|FileIO|setSource)|"
@@ -220,7 +298,8 @@ _OBFUSCATION = [
     (re.compile(r"\bFunction\s*\("), "Function(", "obfuscation"),
     (re.compile(r"\batob\s*\("), "atob(", "obfuscation"),
     (re.compile(r"eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k"), "packed JS", "obfuscation"),
-    (re.compile(r"String\.fromCharCode\s*\("), "String.fromCharCode", "obfuscation"),
+    # Common in key handling; on its own it is a hint, not a block.
+    (re.compile(r"String\.fromCharCode\s*\("), "String.fromCharCode", "obfuscation", "warn"),
     (re.compile(rf"[A-Za-z0-9+/]{{{BASE64_MIN},}}={{0,2}}"), "huge base64 blob", "obfuscation"),
 ]
 
@@ -233,6 +312,81 @@ _DOC_EXEC = [
 ]
 
 _HOST_RE = re.compile(r"https?://([A-Za-z0-9.-]+)")
+
+
+_QUANTIFIERS = "?*+{"
+
+
+def required_text(regex: re.Pattern[str]) -> str:
+    """Plain text every match of `regex` must contain, or '' when none is sure.
+
+    A line that lacks it cannot match, and `text in line` costs a fraction of a
+    regex search. Most lines match nothing, so this is where the scan's time goes.
+
+    Only text outside any group or class counts, with no quantifier on it, in a
+    pattern with no top-level `|` and no case folding. Anything else gives ''.
+    """
+    if regex.flags & re.IGNORECASE:
+        return ""
+    source = regex.pattern
+    runs: list[str] = []
+    run = ""
+    depth = 0
+    in_class = False
+    index = 0
+    while index < len(source):
+        char = source[index]
+        step = 1
+        literal = ""
+        if char == "\\" and index + 1 < len(source):
+            step = 2
+            escaped = source[index + 1]
+            # \. is a dot; \b, \s, \w and the like are not text.
+            literal = "" if escaped.isalnum() else escaped
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "{":
+            # A repeat count, {0,120}: skip it whole. A literal brace is \{.
+            close = source.find("}", index)
+            step = (close - index + 1) if close != -1 else len(source) - index
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and depth == 0:
+            return ""
+        elif char not in ".^$" + _QUANTIFIERS + "}":
+            literal = char
+        if literal and depth == 0 and not in_class:
+            following = source[index + step : index + step + 1]
+            if following and following in _QUANTIFIERS:
+                literal = ""  # optional or repeated: not sure to be there once
+        if literal and depth == 0 and not in_class:
+            run += literal
+        else:
+            if run:
+                runs.append(run)
+            run = ""
+        index += step
+    if run:
+        runs.append(run)
+    best = max(runs, key=len, default="")
+    return best if len(best) >= 3 else ""
+
+
+def _rows(specs: list[tuple]) -> list[tuple]:
+    """(regex, label, category, severity, required text) rows; block when severity is left out."""
+    return [
+        (spec[0], spec[1], spec[2], spec[3] if len(spec) > 3 else "block", required_text(spec[0]))
+        for spec in specs
+    ]
+
+
+_CODE_PATTERNS = _rows(_NETWORK_APIS + _PROCESS_APIS + _PERSISTENCE + _SECRET_APIS + _OBFUSCATION)
+_CODE_BLOCK_PATTERNS = [row for row in _CODE_PATTERNS if row[3] == "block"]
+_DOC_PATTERNS = _rows(_DOC_EXEC)
 
 _GITHUB_REPO_RE = re.compile(
     r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$",
@@ -262,6 +416,7 @@ class ScanResult:
     scanned_files: int = 0
     source: str = "catalog"
     error: str = ""
+    commit: str = ""  # commit the scanned copy was at, when the fetch told us
 
     def allows_install(self, accept_scan_risks: bool = False) -> bool:
         """Fetch/parse failure cannot be overridden. Block hits need the flag. Warn does not refuse."""
@@ -293,6 +448,8 @@ class ScanResult:
         if self.repo:
             bits.append(self.repo)
         source = f"source: {self.source}"
+        if self.commit:
+            source += f"  commit: {self.commit[:12]}"
         if self.error:
             source += f"  error: {self.error}"
         bits.append(source)
@@ -393,19 +550,51 @@ def _looks_like_archive(data: bytes) -> bool:
     return False
 
 
-def extract_archive(data: bytes, dest: Path) -> Path:
+class TreeTooLarge(ValueError):
+    """The repo unpacks past the scan's limits. Never retried another way."""
+
+
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
+def _clean_commit(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if _COMMIT_RE.match(text) else ""
+
+
+def unpack_archive(data: bytes, dest: Path) -> tuple[Path, str]:
+    """Unpack a gzip tar under dest. Returns (root, commit).
+
+    Members are counted and sized as they are read, so an archive built to
+    unpack into gigabytes is refused before anything is written. GitHub records
+    the commit an archive was cut from in its pax header; it is '' elsewhere.
+    """
     dest.mkdir(parents=True, exist_ok=True)
     if not _looks_like_archive(data):
         raise ValueError("response is not a gzip tar archive")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-        members = tar.getmembers()
-        if len(members) > MAX_EXTRACTED_FILES:
-            raise ValueError(f"archive has too many files ({len(members)})")
-        tar.extractall(dest, filter="data")
+        members: list[tarfile.TarInfo] = []
+        total = 0
+        for member in tar:
+            members.append(member)
+            if len(members) > MAX_EXTRACTED_FILES:
+                raise ValueError(f"archive has too many files (more than {MAX_EXTRACTED_FILES})")
+            if member.isfile():
+                total += max(0, int(member.size))
+            if total > MAX_EXTRACTED_BYTES:
+                raise ValueError(
+                    f"archive unpacks past {MAX_EXTRACTED_BYTES // (1024 * 1024)} MiB"
+                )
+        commit = _clean_commit((tar.pax_headers or {}).get("comment"))
+        tar.extractall(dest, members=members, filter="data")
     entries = [p for p in dest.iterdir() if p.name not in {".", ".."}]
     if len(entries) == 1 and entries[0].is_dir():
-        return entries[0]
-    return dest
+        return entries[0], commit
+    return dest, commit
+
+
+def extract_archive(data: bytes, dest: Path) -> Path:
+    return unpack_archive(data, dest)[0]
 
 
 def shallow_clone(url: str, dest: Path) -> None:
@@ -416,22 +605,49 @@ def shallow_clone(url: str, dest: Path) -> None:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = ""
     env["GCM_INTERACTIVE"] = "never"
+    # The copy is only read. An LFS filter would download more from the repo.
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
     cmd = [
         "git",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.symlinks=false",
+        "-c",
         "protocol.file.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
         "-c",
         "clone.recurseSubmodules=false",
         "clone",
         "--depth",
         "1",
         "--single-branch",
+        "--no-tags",
         "--no-recurse-submodules",
+        "--no-checkout",
+        "--",
         url,
         str(dest),
     ]
+    _git(cmd, env, "git clone")
+    # Nothing is on disk but the compressed pack. Size the tree before the
+    # checkout writes it out, so a repo built to unpack into gigabytes is refused.
+    safe = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false"]
+    listing = _git([*safe, "-C", str(dest), "ls-tree", "-r", "-l", "HEAD"], env, "git ls-tree")
+    files, total = _tree_size(listing)
+    if files > MAX_CLONE_FILES:
+        raise TreeTooLarge(f"repository has too many files ({files})")
+    if total > MAX_CLONE_BYTES:
+        raise TreeTooLarge(
+            f"repository unpacks to {total // (1024 * 1024)} MiB (limit {MAX_CLONE_BYTES // (1024 * 1024)})"
+        )
+    _git([*safe, "-C", str(dest), "checkout", "--quiet", "HEAD", "--", "."], env, "git checkout")
+
+
+def _git(cmd: list[str], env: dict[str, str], what: str) -> str:
     try:
         completed = subprocess.run(
             cmd,
@@ -440,47 +656,105 @@ def shallow_clone(url: str, dest: Path) -> None:
             timeout=CLONE_TIMEOUT,
             env=env,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError as exc:
         raise RuntimeError("git is not available") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("git clone timed out") from exc
+        raise RuntimeError(f"{what} timed out") from exc
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "git clone failed").strip()
+        detail = (completed.stderr or completed.stdout or f"{what} failed").strip()
         raise RuntimeError(detail)
+    return completed.stdout or ""
+
+
+def _tree_size(listing: str) -> tuple[int, int]:
+    """(files, bytes) from `git ls-tree -r -l`. Submodule rows carry no size."""
+    files = 0
+    total = 0
+    for line in listing.splitlines():
+        head = line.split("\t", 1)[0].split()
+        if len(head) < 4 or head[1] != "blob":
+            continue
+        files += 1
+        try:
+            total += int(head[3])
+        except ValueError:
+            continue
+    return files, total
+
+
+def _clone_commit(path: Path) -> str:
+    """HEAD of a clone this module just made (hooks off, never a user's repo)."""
+    try:
+        completed = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return _clean_commit(completed.stdout) if completed.returncode == 0 else ""
+
+
+@dataclass
+class FetchedTree:
+    root: Path
+    source: str  # "archive" or "clone"
+    commit: str = ""
 
 
 @contextmanager
 def fetched_tree(url: str) -> Iterator[tuple[Path, str]]:
     """Yield (root, source) for a GitHub archive or a hookless shallow clone."""
+    with fetched_copy(url) as tree:
+        yield tree.root, tree.source
+
+
+@contextmanager
+def fetched_copy(url: str) -> Iterator[FetchedTree]:
+    """Like fetched_tree, and also says which commit the copy is at."""
     if not allowed_install_url(url):
         raise PermissionError(f"blocked url: {url}")
     with tempfile.TemporaryDirectory(prefix="omastore-scan-") as tmp:
         dest = Path(tmp)
-        last_error: Exception | None = None
-        for archive_url in github_archive_urls(url):
-            try:
-                data = fetch_bytes(archive_url, timeout=FETCH_TIMEOUT, limit=MAX_ARCHIVE_BYTES)
-                root = extract_archive(data, dest / "archive")
-                yield root, "archive"
-                return
-            except (
-                PermissionError,
-                ValueError,
-                OSError,
-                tarfile.TarError,
-                urllib.error.URLError,
-                TimeoutError,
-            ) as exc:
-                last_error = exc
-                continue
+        # The copy is fetched first and handed over after, so an error raised
+        # while it is being read is never mistaken for a failed download.
+        fetched = _fetch_archive(url, dest / "archive")
+        if isinstance(fetched, FetchedTree):
+            yield fetched
+            return
         clone_dir = dest / "git"
         try:
             shallow_clone(url, clone_dir)
-            yield clone_dir, "clone"
-        except (PermissionError, RuntimeError, OSError) as exc:
-            detail = str(exc) or str(last_error) or "could not fetch repository"
+        except (PermissionError, RuntimeError, OSError, ValueError) as exc:
+            detail = str(exc) or str(fetched) or "could not fetch repository"
             raise RuntimeError(detail) from exc
+        yield FetchedTree(clone_dir, "clone", _clone_commit(clone_dir))
+
+
+def _fetch_archive(url: str, dest: Path) -> FetchedTree | Exception | None:
+    """The first GitHub archive that unpacks, else the last error (None if none tried)."""
+    last_error: Exception | None = None
+    for archive_url in github_archive_urls(url):
+        try:
+            data = fetch_bytes(archive_url, timeout=FETCH_TIMEOUT, limit=MAX_ARCHIVE_BYTES)
+            root, commit = unpack_archive(data, dest)
+            return FetchedTree(root, "archive", commit)
+        except (
+            PermissionError,
+            ValueError,
+            OSError,
+            tarfile.TarError,
+            urllib.error.URLError,
+            TimeoutError,
+        ) as exc:
+            last_error = exc
+            shutil.rmtree(dest, ignore_errors=True)
+            continue
+    return last_error
 
 
 def _rel(root: Path, path: Path) -> str:
@@ -531,9 +805,57 @@ def _add(
     why: str,
     snippet: str = "",
 ) -> None:
-    if len(findings) >= MAX_FINDINGS:
-        return
-    findings.append(Finding(severity, category, path, line, why, snippet))
+    _keep(findings, Finding(severity, category, path, line, why, snippet))
+
+
+def _keep(findings: list[Finding], finding: Finding) -> bool:
+    """Record a finding. True when it was kept.
+
+    Each severity has its own room. With one shared cap, a file padded with
+    warnings filled the report before a block further down was ever read.
+    """
+    if sum(1 for row in findings if row.severity == finding.severity) >= MAX_FINDINGS:
+        return False
+    findings.append(finding)
+    return True
+
+
+def _manifest_refs(payload: dict) -> list[str]:
+    """Files a manifest names: Omarchy's entryPoints map, plus older key spellings."""
+    refs: list[str] = []
+    for key in MANIFEST_FILE_KEYS:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            refs.append(value.strip())
+    for key in MANIFEST_FILE_LIST_KEYS:
+        value = payload.get(key)
+        if isinstance(value, list):
+            refs.extend(str(item).strip() for item in value if str(item).strip())
+    for key in MANIFEST_FILE_MAP_KEYS:
+        value = payload.get(key)
+        if isinstance(value, dict):
+            refs.extend(item.strip() for item in value.values() if isinstance(item, str) and item.strip())
+    return refs
+
+
+def manifest_files(root: Path) -> list[Path]:
+    """Files under root that a manifest names. Unreadable manifests name none."""
+    root = root.resolve()
+    found: list[Path] = []
+    for name in MANIFEST_NAMES:
+        try:
+            payload = json.loads((root / name).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for ref in _manifest_refs(payload):
+            if ref.startswith(("http://", "https://", "-")) or "\x00" in ref:
+                continue
+            candidate = (root / ref).resolve()
+            if _is_under(root, candidate) and candidate.is_file():
+                found.append(candidate)
+    return found
 
 
 def audit_manifest(root: Path) -> list[Finding]:
@@ -559,15 +881,7 @@ def audit_manifest(root: Path) -> list[Finding]:
         if not isinstance(payload, dict):
             _add(findings, "block", "manifest", rel, None, "manifest is not an object")
             continue
-        refs: list[str] = []
-        for key in MANIFEST_FILE_KEYS:
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                refs.append(value.strip())
-        for key in MANIFEST_FILE_LIST_KEYS:
-            value = payload.get(key)
-            if isinstance(value, list):
-                refs.extend(str(item).strip() for item in value if str(item).strip())
+        refs = _manifest_refs(payload)
         command = payload.get("installCommand") or payload.get("install")
         if isinstance(command, str) and command.strip():
             _add(
@@ -629,71 +943,161 @@ def _scan_line(
     code: bool,
     per_file: list[int],
 ) -> None:
-    if per_file[0] >= MAX_FINDINGS_PER_FILE or len(findings) >= MAX_FINDINGS:
+    """Match one line. per_file is [warns kept, blocks kept] for this file.
+
+    The two counts are capped apart, and a full warn count never ends the read:
+    block patterns are tried on every line of every file.
+    """
+    while len(per_file) < 2:
+        per_file.append(0)
+
+    def note(severity: Severity, category: str, why: str) -> None:
+        slot = 1 if severity == "block" else 0
+        if per_file[slot] >= MAX_FINDINGS_PER_FILE:
+            return
+        if _keep(findings, Finding(severity, category, rel, lineno, why, _snippet(line))):
+            per_file[slot] += 1
+
+    warns_full = per_file[0] >= MAX_FINDINGS_PER_FILE
+    if warns_full and per_file[1] >= MAX_FINDINGS_PER_FILE:
         return
-    patterns = _NETWORK_APIS + _PROCESS_APIS + _SECRET_APIS + _OBFUSCATION if code else _DOC_EXEC
-    for spec in patterns:
-        regex, label, category = spec[0], spec[1], spec[2]
-        severity: Severity = spec[3] if len(spec) > 3 else "block"  # type: ignore[misc]
+    if not code:
+        rows = _DOC_PATTERNS
+    elif warns_full:
+        rows = _CODE_BLOCK_PATTERNS
+    else:
+        rows = _CODE_PATTERNS
+    for regex, label, category, severity, needed in rows:
+        if needed and needed not in line:
+            continue
+        if severity == "warn" and warns_full:
+            continue
         if regex.search(line):
-            _add(
-                findings,
-                severity,
-                category,
-                rel,
-                lineno,
-                label,
-                _snippet(line),
-            )
-            per_file[0] += 1
-            if per_file[0] >= MAX_FINDINGS_PER_FILE or len(findings) >= MAX_FINDINGS:
-                return
-    if code:
+            note(severity, category, label)
+    if not code:
+        return
+    if "json" in line or "JSON" in line or "Json" in line:
         if _SHELL_JSON_WRITE.search(line):
-            _add(
-                findings,
-                "block",
-                "secrets",
-                rel,
-                lineno,
-                "writes shell.json",
-                _snippet(line),
-            )
-            per_file[0] += 1
-        elif _SHELL_JSON.search(line):
-            _add(
-                findings,
-                "warn",
-                "secrets",
-                rel,
-                lineno,
-                "touches shell.json",
-                _snippet(line),
-            )
-            per_file[0] += 1
-        for match in _HOST_RE.finditer(line):
-            host = match.group(1)
-            if _host_ok(host):
+            note("block", "secrets", "writes shell.json")
+        elif not warns_full and _SHELL_JSON.search(line):
+            note("warn", "secrets", "touches shell.json")
+    if warns_full or "://" not in line:
+        return
+    for match in _HOST_RE.finditer(line):
+        host = match.group(1)
+        if not _host_ok(host):
+            note("warn", "network", f"raw host {host}")
+
+
+def _head(path: Path, size: int = 4) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(size)
+    except OSError:
+        return b""
+
+
+def _referenced_paths(root: Path, source: Path, line: str) -> list[Path]:
+    """Code files a line names by a quoted relative path, resolved under root."""
+    found: list[Path] = []
+    if "." not in line or not ('"' in line or "'" in line or "`" in line):
+        return found
+    for match in _REF_RE.finditer(line):
+        ref = match.group(1).removeprefix("file://")
+        if "://" in ref or ref.startswith(("/", "-")):
+            continue
+        for base in (source.parent, root):
+            try:
+                candidate = (base / ref).resolve()
+            except OSError:
                 continue
-            _add(
-                findings,
-                "warn",
-                "network",
-                rel,
-                lineno,
-                f"raw host {host}",
-                _snippet(line),
-            )
-            per_file[0] += 1
-            if per_file[0] >= MAX_FINDINGS_PER_FILE:
-                return
+            if _is_under(root, candidate) and candidate.is_file():
+                found.append(candidate)
+                break
+    return found
+
+
+class _Audit:
+    """One walk of a tree. Never executes anything in it."""
+
+    def __init__(self, root: Path, findings: list[Finding]) -> None:
+        self.root = root
+        self.findings = findings
+        self.scanned = 0
+        self.seen: set[Path] = set()
+        self.refs: list[Path] = []
+
+    def file(self, path: Path, *, referenced: bool = False) -> None:
+        """Read one file. `referenced` files come from a skipped directory."""
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        if resolved in self.seen or not _is_under(self.root, resolved):
+            return
+        self.seen.add(resolved)
+        name = path.name
+        suffix = path.suffix.lower()
+        rel = _rel(self.root, path)
+        magic = _head(path)
+        if magic.startswith(_ELF_MAGIC) or suffix in NATIVE_SUFFIXES:
+            _add(self.findings, "block", "binary", rel, None, "ships a native binary (cannot be scanned)")
+            return
+        if suffix in COMPILED_SUFFIXES:
+            _add(self.findings, "warn", "binary", rel, None, "ships compiled code (cannot be scanned)")
+            return
+        if not referenced and _is_test_file(name):
+            return
+        if suffix in SKIP_SUFFIXES:
+            return
+        code = suffix in CODE_SUFFIXES or suffix == "" or magic.startswith(b"#!")
+        doc = suffix in DOC_SUFFIXES
+        if not code and not doc:
+            return
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if size > MAX_SCAN_FILE_BYTES:
+            if code:
+                _add(
+                    self.findings,
+                    "warn",
+                    "catalog",
+                    rel,
+                    None,
+                    f"too large to scan ({size // 1024} KiB of code, not read)",
+                )
+            return
+        lines = _text_lines(path)
+        if lines is None:
+            return
+        self.scanned += 1
+        per_file = [0, 0]
+        as_code = code or not doc
+        check_bidi = as_code and suffix not in _BIDI_DATA_SUFFIXES
+        bidi_flagged = False
+        for lineno, line in enumerate(lines, 1):
+            if as_code:
+                self.refs.extend(_referenced_paths(self.root, path, line))
+            if check_bidi and not bidi_flagged and _BIDI_CONTROL.search(line):
+                bidi_flagged = True
+                _add(
+                    self.findings,
+                    "warn",
+                    "obfuscation",
+                    rel,
+                    lineno,
+                    "hidden text-direction character (code may not read as it looks)",
+                )
+            _scan_line(self.findings, rel, lineno, line, code=as_code, per_file=per_file)
 
 
 def audit_tree(root: Path) -> tuple[list[Finding], int]:
     findings = audit_manifest(root)
-    scanned = 0
     skipped_vendor = False
     root = root.resolve()
+    audit = _Audit(root, findings)
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         kept: list[str] = []
@@ -705,29 +1109,26 @@ def audit_tree(root: Path) -> tuple[list[Finding], int]:
             kept.append(name)
         dirnames[:] = kept
         for name in filenames:
-            path = current / name
-            if not _is_under(root, path):
+            audit.file(current / name)
+    # tests/, dist/ and vendor/ are skipped as noise, but not when the plugin
+    # loads from them: a file the manifest names, or that scanned code names by
+    # a quoted path, is read wherever it sits.
+    pending = [*manifest_files(root), *audit.refs]
+    audit.refs = []
+    pulled = 0
+    while pending and pulled < MAX_REFERENCED_FILES:
+        path = pending.pop()
+        try:
+            if path.resolve() in audit.seen:
                 continue
-            if _is_test_file(name):
+            if ".git" in path.resolve().relative_to(root).parts:
                 continue
-            suffix = path.suffix.lower()
-            if suffix in SKIP_SUFFIXES:
-                continue
-            rel = _rel(root, path)
-            code = suffix in CODE_SUFFIXES or suffix == ""
-            doc = suffix in DOC_SUFFIXES
-            if not code and not doc:
-                if suffix:
-                    continue
-            lines = _text_lines(path)
-            if lines is None:
-                continue
-            scanned += 1
-            per_file = [0]
-            for lineno, line in enumerate(lines, 1):
-                _scan_line(findings, rel, lineno, line, code=code or not doc, per_file=per_file)
-                if per_file[0] >= MAX_FINDINGS_PER_FILE or len(findings) >= MAX_FINDINGS:
-                    break
+        except (OSError, ValueError):
+            continue
+        pulled += 1
+        audit.file(path, referenced=True)
+        pending.extend(audit.refs)
+        audit.refs = []
     if skipped_vendor:
         _add(
             findings,
@@ -737,7 +1138,7 @@ def audit_tree(root: Path) -> tuple[list[Finding], int]:
             None,
             "skipped vendor/node_modules/.git (not fully scanned)",
         )
-    return findings, scanned
+    return findings, audit.scanned
 
 
 def _verdict(findings: list[Finding], *, error: str = "", source: str = "catalog") -> Verdict:
@@ -757,7 +1158,10 @@ def _result(
     scanned_files: int = 0,
     source: str = "catalog",
     error: str = "",
+    commit: str = "",
 ) -> ScanResult:
+    # Blocks lead, so the lines a short list shows are the ones that decide.
+    findings = sorted(findings, key=lambda finding: finding.severity != "block")
     return ScanResult(
         item_key=item.key,
         item_id=item.id,
@@ -769,6 +1173,7 @@ def _result(
         scanned_files=scanned_files,
         source=source if not error else "failed",
         error=error,
+        commit=commit,
     )
 
 
@@ -899,11 +1304,17 @@ def _bwrap_audit(root: Path) -> tuple[list[Finding], int]:
         "/dev",
         "--tmpfs",
         "/tmp",
+        # -try: a kernel that refuses a new user namespace still gets the rest.
+        "--unshare-user-try",
         "--unshare-net",
         "--unshare-pid",
         "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
         "--cap-drop",
         "ALL",
+        # No controlling terminal to type into, and gone if omastore goes.
+        "--new-session",
         "--die-with-parent",
         "--clearenv",
         "--setenv",
@@ -942,6 +1353,7 @@ def _bwrap_audit(root: Path) -> tuple[list[Finding], int]:
         capture_output=True,
         text=True,
         timeout=SANDBOX_TIMEOUT,
+        stdin=subprocess.DEVNULL,
     )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "bwrap failed").strip()
@@ -1018,10 +1430,16 @@ def scan_item(item: Item, *, tree: Path | None = None) -> ScanResult:
         return result
     url = (item.install_url or item.repo or "").strip()
     try:
-        with fetched_tree(url) as (root, source):
-            extra, scanned = sandboxed_audit_tree(root)
+        with fetched_copy(url) as tree:
+            extra, scanned = sandboxed_audit_tree(tree.root)
             findings.extend(extra)
-            result = _result(item, findings, scanned_files=scanned, source=source)
+            result = _result(
+                item,
+                findings,
+                scanned_files=scanned,
+                source=tree.source,
+                commit=tree.commit,
+            )
             save_scan_cache(item, result)
             return result
     except (KeyboardInterrupt, SystemExit):
@@ -1217,6 +1635,7 @@ def scan_payload(result: ScanResult) -> dict:
         "error": result.error,
         "item": result.item_key,
         "repo": result.repo,
+        "commit": result.commit,
         "scanned_files": result.scanned_files,
         "findings": [
             {

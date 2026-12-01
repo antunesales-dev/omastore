@@ -129,6 +129,10 @@ def local_preview_path(item) -> Path | None:
         return theme_preview_file(ident)
     if kind == "plugin":
         return plugin_preview_file(ident)
+    if kind == "icons":
+        from omastore.local import icon_set_preview_file
+
+        return icon_set_preview_file(ident)
     return None
 
 

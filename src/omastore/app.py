@@ -14,6 +14,7 @@ from rich.text import Text
 
 from omastore.actions import (
     ActionResult,
+    apply_item,
     apply_theme,
     describe_outdated_update,
     disable_plugin,
@@ -108,6 +109,29 @@ PALETTE_KEYS = [
     "color14",
     "color15",
 ]
+
+
+# The plugin catalog passed 7,000 listings, and laying out every row took the
+# list about half a second on each search. Rows are drawn a page at a time; the
+# last row asks for more, and each ask triples what is drawn.
+ROW_PAGE = 500
+MORE_ROW_ID = "more__"
+
+
+def next_row_limit(limit: int) -> int:
+    """How many rows to draw after the user asks for more."""
+    return max(ROW_PAGE, limit * 3)
+
+
+def row_limit_for(limit: int, selected_index: int) -> int:
+    """A limit that still draws the selected row, in whole pages. Never shrinks."""
+    if selected_index < limit:
+        return limit
+    return (selected_index // ROW_PAGE + 1) * ROW_PAGE
+
+
+def more_prompt(remaining: int) -> Text:
+    return Text(f"↓ {remaining} more  ·  keep going, or search to narrow", style="dim")
 
 
 def sort_items(items: list[Item], tab: Tab, query: Query | None = None) -> list[Item]:
@@ -207,6 +231,8 @@ def action_groups(item: Item, *, trying: bool = False, bulk_outdated: bool = Fal
             do.append("[b] back")
             if item.can_apply:
                 do.append("[a] apply")
+    if item.kind == "icons" and item.can_apply:
+        do.append("[a] apply")
     if item.can_enable:
         do.append("[e] enable")
     if item.can_disable:
@@ -217,6 +243,9 @@ def action_groups(item: Item, *, trying: bool = False, bulk_outdated: bool = Fal
         do.append("[u] update")
     if item.can_remove:
         do.append("[x] remove")
+    if item.kind == "icons":
+        # A set on this machine: no repo, catalog page or author to open.
+        return do, ["[p] zoom"]
     look = ["[o] repo", "[c] catalog", "[p] zoom"]
     if item.author or (item.repo and "github.com/" in item.repo):
         look.append("[g] by author")
@@ -250,11 +279,15 @@ def format_action_hints(actions: list[str], width: int = 48) -> str:
     return "\n".join(lines)
 
 
+def kind_label(item: Item) -> str:
+    return "icon set" if item.kind == "icons" else item.kind
+
+
 def confirm_prompt(action: str, item: Item, scan: ScanResult | None = None) -> str:
     if action == "update" and item.kind == "theme":
         lines = ["update all extra git themes?", f"{item.kind} “{item.name}”?"]
     else:
-        lines = [f"{action} {item.kind} “{item.name}”?"]
+        lines = [f"{action} {kind_label(item)} “{item.name}”?"]
     loc = item.repo or item.install_url
     if loc:
         lines.append(str(loc))
@@ -276,6 +309,8 @@ def confirm_prompt(action: str, item: Item, scan: ScanResult | None = None) -> s
         lines.append("Community plugins and themes run unsandboxed.")
     if action == "install":
         lines.append("This uses the official omarchy command.")
+    if scan is not None and getattr(scan, "commit", ""):
+        lines.append(f"scanned at commit {scan.commit[:12]}")
     if scan is not None and getattr(scan, "verdict", "") == "warn" and scan.findings:
         lines.append("scan warn (not a sandbox):")
         lines.extend(f"- {finding.why}" for finding in scan.findings[:8])
@@ -414,9 +449,10 @@ def item_markdown(
         bits.append("HANCORE verified is a signal; we still scan.")
     if item.kind == "plugin" and not item.first_party and not item.builtin:
         bits.append("Plugins run in omarchy-shell. There is no try; disable or remove to undo.")
-    from omastore.scan import cached_scan_summary
+    if item.kind != "icons":
+        from omastore.scan import cached_scan_summary
 
-    bits.append(cached_scan_summary(item))
+        bits.append(cached_scan_summary(item))
     if item.kind == "plugin":
         from omastore.local import hidden_bar_widgets
 
@@ -433,6 +469,12 @@ def item_markdown(
             right = (item.latest_rev or "?")[:8]
             bits.append(f"`{left}` → `{right}`")
         bits.append("`[u]` updates with the official omarchy command.")
+    if getattr(item, "unshipped", False):
+        bits.append("")
+        bits.append(
+            "The catalog lists this as built-in, but this Omarchy version does not ship it "
+            "(dropped by a later release, or made for other hardware)."
+        )
     if item.install_note:
         bits.append("")
         bits.append(item.install_note)
@@ -445,9 +487,10 @@ def item_markdown(
         return "\n".join(bits)
     if not include_readme:
         return "\n".join(bits)
-    bits.append("")
-    bits.append("Listed in a community catalog. The work belongs to its author.")
-    bits.append("Community plugins and themes run unsandboxed. Read the repo before installing.")
+    if item.kind != "icons":
+        bits.append("")
+        bits.append("Listed in a community catalog. The work belongs to its author.")
+        bits.append("Community plugins and themes run unsandboxed. Read the repo before installing.")
     body = readme if readme is not None else item.readme
     if body:
         bits.extend(["", "---", "", "## About", "", body])
@@ -863,6 +906,9 @@ class OmaStoreApp(App[None]):
         self.search = self.filters.text
         self.items: list[Item] = []
         self.shown: list[Item] = []
+        self._row_limit = ROW_PAGE
+        self._row_scope: tuple | None = None
+        self._reveal_selected = False  # the next rebuild must draw as far as the selection
         self.pack_shown: list[Pack] = []
         self.selected: Item | None = None
         self.selected_pack: Pack | None = None
@@ -1147,6 +1193,7 @@ class OmaStoreApp(App[None]):
                 box.value = self.search
         self.tab = "plugins" if item.kind == "plugin" else "themes"
         self.selected = item
+        self._reveal_selected = True
         self._paint_tabs()
         self._rebuild_list()
 
@@ -1257,11 +1304,25 @@ class OmaStoreApp(App[None]):
     def on_option_selected(self, event: OptionList.OptionSelected) -> None:
         pointer = self._list_pointer
         self._list_pointer = False
+        if event.option_id == MORE_ROW_ID:
+            # Enter on "more" draws more rows. It never acts on a listing.
+            self._show_more_rows()
+            return
         if event.option_id:
             self._select_key(event.option_id, immediate=True)
         if pointer:
             return
         self._activate_selected()
+
+    def _show_more_rows(self) -> None:
+        """Draw the next rows and land on the first new one."""
+        if self._row_limit >= len(self.shown):
+            return
+        first_new = self.shown[self._row_limit]
+        self._row_limit = next_row_limit(self._row_limit)
+        self.selected = first_new
+        self._reveal_selected = True
+        self._rebuild_list()
 
     def _activate_selected(self) -> None:
         if self.tab == "packs":
@@ -1361,10 +1422,24 @@ class OmaStoreApp(App[None]):
         row_width = listing.size.width or 40
         if row_width > 4:
             row_width -= 3
+        # A new search or tab starts again from one page.
+        reveal = self._reveal_selected
+        self._reveal_selected = False
+        selected_at = next((i for i, item in enumerate(self.shown) if item.key == previous), 0)
+        scope = (self.tab, self._active_query())
+        if scope != self._row_scope:
+            self._row_scope = scope
+            self._row_limit = ROW_PAGE
+            # A selection left over from the last search is not worth drawing
+            # thousands of rows for. A jump to a listing is.
+            if not reveal and selected_at >= ROW_PAGE:
+                selected_at = 0
+        self._row_limit = row_limit_for(self._row_limit, selected_at)
+        drawn = self.shown[: self._row_limit]
         options: list[Option] = []
         option_at: list[int] = []
         last_section: int | None = None
-        for item in self.shown:
+        for item in drawn:
             if self.tab == "installed":
                 section = installed_section(item)
                 if section != last_section:
@@ -1373,10 +1448,12 @@ class OmaStoreApp(App[None]):
                     last_section = section
             option_at.append(len(options))
             options.append(Option(list_prompt(item, row_width, tab=self.tab), id=item.key.replace(":", "__")))
+        if len(self.shown) > len(drawn):
+            options.append(Option(more_prompt(len(self.shown) - len(drawn)), id=MORE_ROW_ID))
         listing.clear_options()
         if options:
             listing.add_options(options)
-            index = next((i for i, item in enumerate(self.shown) if item.key == previous), 0)
+            index = selected_at
             listing.highlighted = option_at[index]
             same = bool(previous) and self.shown[index].key == previous
             if same:
@@ -1470,6 +1547,9 @@ class OmaStoreApp(App[None]):
 
     def _select_key(self, key: str, *, immediate: bool = False) -> None:
         if not key or key.startswith("hdr__"):
+            return
+        if key == MORE_ROW_ID:
+            self._show_more_rows()
             return
         if key.startswith("pack__") or self.tab == "packs":
             pack = get_pack(key.removeprefix("pack__"))
@@ -1567,10 +1647,10 @@ class OmaStoreApp(App[None]):
             listed = f"listed as {item.local_name}"
         subtitle = "  ·  ".join(
             part
-            for part in (item.kind, item.author, item.status_label, listed)
+            for part in (kind_label(item), item.author, item.status_label, listed)
             if part
         )
-        header.append(subtitle or item.kind, style="dim")
+        header.append(subtitle or kind_label(item), style="dim")
         if item.warnings:
             header.append("\n")
             header.append("warnings: " + "; ".join(item.warnings[:3]), style="yellow")
@@ -1919,7 +1999,7 @@ class OmaStoreApp(App[None]):
             result = update(item, **kwargs)
         else:
             runners = {
-                "apply": apply_theme,
+                "apply": apply_item if item.kind == "icons" else apply_theme,
                 "enable": enable_plugin,
                 "disable": disable_plugin,
                 "remove": remove,
@@ -1929,7 +2009,11 @@ class OmaStoreApp(App[None]):
 
     def _action_done(self, name: str, item: Item, result: ActionResult) -> None:
         if result.ok:
-            self.notify(f"{name} {item.name}: {result.message}")
+            if getattr(result, "note", ""):
+                # The command worked, but there is something to read first.
+                self.notify(f"{name} {item.name}: {result.message}", severity="warning", timeout=20)
+            else:
+                self.notify(f"{name} {item.name}: {result.message}")
             self.load_items()
         else:
             self.notify(f"{name} failed: {result.message}", severity="error")
