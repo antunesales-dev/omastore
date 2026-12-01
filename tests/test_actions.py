@@ -377,3 +377,35 @@ def test_remove_dry_run_does_not_restore(monkeypatch) -> None:
     monkeypatch.setattr("omastore.local.restore_hidden_bar_widgets", lambda pid: called.append(pid))
     remove(_plugin(id="groups.plugin", installed=True), dry_run=True)
     assert called == []
+
+
+class _Scan:
+    def __init__(self, commit: str = "") -> None:
+        self.commit = commit
+
+    def allows_install(self, accept: bool = False) -> bool:
+        return True
+
+
+def test_install_says_when_the_installed_commit_is_not_the_scanned_one(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("omastore.actions.run_omarchy", lambda *a, **k: _Ok())
+    monkeypatch.setattr("omastore.local.installed_plugin_path", lambda ident: tmp_path)
+    monkeypatch.setattr("omastore.local.git_head", lambda path: "b" * 40)
+    changed = install(_plugin(), scan_result=_Scan("a" * 40))
+    assert changed.ok
+    assert "is not the one that was scanned" in changed.note
+    assert "bbbbbbbb" in changed.message and "aaaaaaaa" in changed.message
+    assert "omastore scan plugin:foo" in changed.message
+
+    same = install(_plugin(), scan_result=_Scan("b" * 40))
+    assert same.ok and same.note == ""
+    unknown = install(_plugin(), scan_result=_Scan(""))
+    assert unknown.ok and unknown.note == ""
+    dry = install(_plugin(), scan_result=_Scan("a" * 40), dry_run=True)
+    assert dry.note == ""
+
+
+def test_pin_note_is_skipped_when_the_install_cannot_be_found(monkeypatch) -> None:
+    monkeypatch.setattr("omastore.actions.run_omarchy", lambda *a, **k: _Ok())
+    monkeypatch.setattr("omastore.local.installed_plugin_path", lambda ident: None)
+    assert install(_plugin(), scan_result=_Scan("a" * 40)).note == ""

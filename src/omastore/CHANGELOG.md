@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01
+
+Ready for Omarchy 4.6, a stricter scan, and a faster start. Still works on 4.5.
+
+**Omarchy 4.6.** Icon sets are on the Installed tab: `a` or `enter` switches, `x` removes one of yours. `omastore icons` lists them and `omastore icons set <name>` picks one, both through `omarchy icons`. A stock theme made for other hardware is hidden when `omarchy theme list` leaves it out. A theme the catalog calls built-in that this Omarchy no longer ships (Osaka Jade on 4.6) says **not in this Omarchy** instead of stock.
+
+**Doctor.** `omastore doctor` prints the Omarchy version, whether icon sets and the scan sandbox are there, and the state of git, the catalogs and MCP.
+
+**Scan: nothing hides a block.** Warnings and blocks are now counted apart. Before, eight warnings in one file, or forty in a repo, filled the report and a block further down was never read. Blocks are listed first.
+
+**Scan: what it reads.** `curl | bash` is a block in scripts, not only in a README. The manifest's `entryPoints` are checked. A file the manifest or the code loads from `tests/`, `dist/` or `vendor/` is read even though those folders are skipped. A native binary is a block. Compiled code and code files over 256 KiB are a warn instead of being passed over in silence. New blocks: browser credential stores, `~/.aws/credentials`, the GitHub CLI token, the login keyring. New warns: `execDetached`, `sudo`, autostart and systemd user units, coding-agent login files, hidden text-direction characters.
+
+**Scan: fewer false blocks.** `subprocess`, `os.system`, `popen`, `ctypes` and `String.fromCharCode` are a warn, the same as QML `Process` and `child_process` since 0.2.8. On 78 real listings, blocks went from 32 to 12.
+
+**Scan: limits.** An archive that unpacks past 96 MiB is refused before anything is written. A clone is sized before checkout and refused past 768 MiB. The scan unpacks into `/tmp`, and it starts on its own when you settle on a row.
+
+**Scan: commit.** The scan records the commit it read. After an install or update, omastore says so if `omarchy` installed a different commit, because the repo changed in between.
+
+**Downloads.** Catalogs, READMEs, previews and archives are https only. A redirect to plain http is refused.
+
+**Sandbox.** The audit also runs in its own user namespace and session, with no terminal to write to. It now starts when Python lives outside `/usr` (mise, pyenv, uv) or `/lib64` is laid out the Debian way; there, every scan used to fail and every install was refused.
+
+**MCP.** `omastore mcp` now speaks one JSON message per line, as MCP clients do. It used to wait for `Content-Length` headers that no MCP client sends, so it never answered. The old framing still works. README text is marked as untrusted.
+
+**Faster.** Opening the TUI no longer spends a second matching themes against the disk. The list draws 500 rows at a time; the last row shows more. Building the plugin list after a search went from about 0.4 s to under 0.1 s.
+
 ## 0.2.9 — 2026-10-08
 
 Catalog refresh no longer closes the TUI when the plugin list outgrows the old cap.

@@ -5,7 +5,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -202,9 +202,10 @@ class Catalogs:
     plugins: list[Item]
     theme_error: str = ""
     plugin_error: str = ""
+    others: list[Item] = field(default_factory=list)  # local-only kinds, e.g. icon sets
 
     def all_items(self) -> list[Item]:
-        return [*self.themes, *self.plugins]
+        return [*self.themes, *self.plugins, *self.others]
 
     def find(self, token: str) -> Item | None:
         token = token.strip()
@@ -212,7 +213,7 @@ class Catalogs:
             return None
         kind = ""
         ident = token
-        if ":" in token and token.split(":", 1)[0] in {"theme", "plugin"}:
+        if ":" in token and token.split(":", 1)[0] in {"theme", "plugin", "icons"}:
             kind, ident = token.split(":", 1)
         matches = [
             item

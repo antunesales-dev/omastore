@@ -1167,3 +1167,46 @@ def test_maybe_pre_scan_skips_fresh_cache(monkeypatch) -> None:
     assert called == ["plugin:x"]
     app._maybe_pre_scan(Item(kind="theme", id="stock", name="Stock", builtin=True))
     assert called == ["plugin:x"]
+
+
+def test_rows_are_drawn_a_page_at_a_time() -> None:
+    from omastore.app import ROW_PAGE, more_prompt, next_row_limit, row_limit_for
+
+    assert row_limit_for(ROW_PAGE, 0) == ROW_PAGE
+    assert row_limit_for(ROW_PAGE, ROW_PAGE - 1) == ROW_PAGE
+    # A selected row past the page is still drawn, in whole pages.
+    assert row_limit_for(ROW_PAGE, ROW_PAGE) == 2 * ROW_PAGE
+    assert row_limit_for(ROW_PAGE, 3200) == 7 * ROW_PAGE
+    # The limit never shrinks under the user: a list that grows keeps its rows.
+    assert row_limit_for(4 * ROW_PAGE, 3) == 4 * ROW_PAGE
+    assert next_row_limit(ROW_PAGE) == 3 * ROW_PAGE
+    assert next_row_limit(3 * ROW_PAGE) == 9 * ROW_PAGE
+    assert "5465 more" in more_prompt(5465).plain
+
+
+def test_more_row_draws_more_and_never_acts() -> None:
+    from types import SimpleNamespace
+
+    from omastore.app import MORE_ROW_ID, ROW_PAGE, OmaStoreApp
+
+    app = OmaStoreApp()
+    app.shown = [
+        Item(kind="plugin", id=f"p{n}", name=f"P{n}", install_url=f"https://github.com/x/p{n}")
+        for n in range(ROW_PAGE + 20)
+    ]
+    app.selected = app.shown[0]
+    acts: list[str] = []
+    rebuilt: list[int] = []
+    app._act = lambda name: acts.append(name)  # type: ignore[method-assign]
+    app._rebuild_list = lambda: rebuilt.append(app._row_limit)  # type: ignore[method-assign]
+
+    app.on_option_selected(SimpleNamespace(option_id=MORE_ROW_ID))  # type: ignore[arg-type]
+    assert acts == [], "enter on the more row installs nothing"
+    assert rebuilt == [3 * ROW_PAGE]
+    assert app.selected is app.shown[ROW_PAGE], "lands on the first new row"
+    assert app._reveal_selected is True
+
+    app._select_key(MORE_ROW_ID)  # everything is drawn now: nothing more to do
+    app._row_limit = len(app.shown)
+    app._select_key(MORE_ROW_ID)
+    assert acts == []

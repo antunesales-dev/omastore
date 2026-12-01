@@ -59,3 +59,21 @@ def test_theme_aliases_include_repo_basename() -> None:
     aliases = theme_aliases(item)
     assert "lumon" in aliases
     assert "omarchy-lumon-theme" in aliases
+
+
+def test_fetches_are_https_only() -> None:
+    assert allowed_fetch_url("https://raw.githubusercontent.com/a/b/main/x.json")
+    assert not allowed_fetch_url("http://raw.githubusercontent.com/a/b/main/x.json")
+    assert not allowed_fetch_url("http://github.com/a/b")
+    assert not allowed_fetch_url("https://user:pw@github.com/a/b")
+    assert not allowed_fetch_url("https://127.0.0.1/x")
+
+
+def test_redirect_to_plain_http_is_refused() -> None:
+    import pytest
+
+    from omastore.safety import _AllowlistRedirects
+
+    handler = _AllowlistRedirects()
+    with pytest.raises(PermissionError):
+        handler.redirect_request(None, None, 302, "Found", {}, "http://github.com/a/b/archive/HEAD.tar.gz")

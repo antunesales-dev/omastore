@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from omastore.filters import (
     Query,
     apply_query,
@@ -272,18 +274,22 @@ def test_plugins_sort_stars_among_uninstalled() -> None:
 
 
 def test_inactive_plugins_hidden_by_default() -> None:
+    # Dates follow the clock: a fixed "fresh" date goes stale 90 days later.
+    now = datetime.now(timezone.utc)
+    long_ago = (now - timedelta(days=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     old = Item(
         kind="plugin",
         id="old",
         name="Old",
-        repo_updated_at="2026-01-01T00:00:00Z",
+        repo_updated_at=long_ago,
         stars=99,
     )
     fresh = Item(
         kind="plugin",
         id="fresh",
         name="Fresh",
-        repo_updated_at="2026-08-20T00:00:00Z",
+        repo_updated_at=recent,
         stars=1,
     )
     have = Item(
@@ -291,7 +297,7 @@ def test_inactive_plugins_hidden_by_default() -> None:
         id="have",
         name="Have",
         installed=True,
-        repo_updated_at="2026-01-01T00:00:00Z",
+        repo_updated_at=long_ago,
         stars=2,
     )
     assert plugin_inactive(old) is True

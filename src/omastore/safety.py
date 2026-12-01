@@ -61,10 +61,16 @@ def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
 
 
 def allowed_fetch_url(url: str) -> bool:
-    """True if url is http(s) to an allowlisted host (never a literal private IP)."""
+    """True if url is https to an allowlisted host (never a literal private IP).
+
+    Plain http is refused: a catalog, README or archive fetched in the clear can
+    be rewritten on the way, and every allowlisted host serves https.
+    """
     if not is_http_url(url):
         return False
     parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.username or parsed.password:
+        return False
     host = parsed.hostname or ""
     ip = _literal_ip(host)
     if ip is not None:
